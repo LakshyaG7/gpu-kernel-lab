@@ -34,7 +34,36 @@ notebooks/run_on_colab.ipynb  runs everything on a free Colab T4
 ## Results
 
 <!-- RESULTS -->
-Results will appear here after running on a GPU (see `results/<gpu>/summary.md`).
+Measured on a **Tesla T4** (Google Colab, torch 2.14, Triton 3.8, CUDA 13.0). Full tables: [`results/tesla-t4/summary.md`](results/tesla-t4/summary.md); profile: [`profile.md`](results/tesla-t4/profile.md); Nsight Compute: [`ncu_softmax_fused.txt`](results/tesla-t4/ncu_softmax_fused.txt).
+
+**Memory-bound ops** (4096 rows, fp16; a device-to-device copy reaches 241 GB/s on this GPU, spec peak 320 GB/s):
+
+| Op (4096 x N) | PyTorch unfused | PyTorch built-in | Triton fused | Speedup vs built-in |
+|---|---|---|---|---|
+| Softmax, N = 4096 | 1.245 ms | 0.405 ms | **0.292 ms** (230 GB/s) | 1.39x |
+| Softmax, N = 8192 | 2.549 ms | 0.704 ms | **0.577 ms** (233 GB/s) | 1.22x |
+| LayerNorm, N = 4096 | 4.794 ms | 0.383 ms | **0.293 ms** (229 GB/s) | 1.31x |
+| LayerNorm, N = 16384 | 18.920 ms | 1.660 ms | **1.126 ms** (238 GB/s) | 1.47x |
+
+- The fused softmax launches **1 kernel instead of 5** and LayerNorm **1 instead of 14** (PyTorch profiler), giving 4.3x and 16x speedups over the unfused PyTorch code.
+- Nsight Compute shows the fused softmax kernel at **86% of peak DRAM throughput** with no register spilling, so it is limited by memory bandwidth, as expected for this op.
+- The fused kernels run at 89-99% of the measured copy bandwidth from N = 512 upwards. `torch.softmax` is faster for very short rows (N = 256) and on par at N = 16384.
+- The online softmax handles any row length (tested up to 131,072 columns) at 160-230 GB/s for N >= 512; it reads the input twice, so it is slower than the fused kernel where both apply.
+
+**CUDA C++ matmul ladder** (fp32, square matrices, time per call):
+
+| N | uncoalesced | coalesced | shared-memory tiled | 1-D block-tiled | cuBLAS |
+|---|---|---|---|---|---|
+| 1024 | 35.39 ms | 3.95 ms | 2.57 ms | **1.15 ms** | 0.45 ms |
+| 2048 | 279.85 ms | 33.78 ms | 21.83 ms | **10.10 ms** | 5.23 ms |
+
+Coalescing alone gives ~9x; shared-memory tiling and register blocking bring the total to **31x** at N = 1024, reaching 39-52% of cuBLAS.
+
+![softmax](results/tesla-t4/softmax.png)
+![layernorm](results/tesla-t4/layernorm.png)
+![cuda matmul](results/tesla-t4/matmul_fp32_cuda.png)
+
+**Known issue: Triton fp16 matmul on the T4.** The Triton matmul passes its correctness tests but reaches only ~1 TFLOP/s against 24-37 TFLOP/s for cuBLAS, and every tile config performs about the same. Triton officially targets GPUs with compute capability 8.0+ (the T4 is 7.5), so `tl.dot` is most likely not lowering to tensor-core MMA instructions here. Next steps: check the generated PTX for `mma.sync`, and rerun on an Ampere or newer GPU.
 <!-- /RESULTS -->
 
 ## Running it
